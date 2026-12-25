@@ -70,6 +70,9 @@ class Radio(app: Application) : AndroidViewModel(app) {
     var song by mutableStateOf("")
     var favs by mutableStateOf(prefs.getStringSet("f", emptySet())!!.toSet())
     var update by mutableStateOf<Pair<String, String>?>(null)
+    val version: String = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
+    var checking by mutableStateOf(false)
+    var updateMsg by mutableStateOf("")
     private var ctl: MediaController? = null
 
     private val listener = object : Player.Listener {
@@ -89,8 +92,19 @@ class Radio(app: Application) : AndroidViewModel(app) {
         }, ContextCompat.getMainExecutor(app))
         thread {
             Stations.refresh(app)?.let { base = it }
-            val v = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
-            update = Update.check(v)
+            update = Update.check(version)
+        }
+    }
+
+    /** Revisión manual desde "Acerca de". */
+    fun checkUpdate() {
+        if (checking) return
+        checking = true; updateMsg = ""
+        thread {
+            updateMsg = try {
+                Update.fetch(version)?.let { update = it; "Hay una versión nueva: ${it.first}" } ?: "Estás al día · v$version"
+            } catch (_: Exception) { "No pude revisar: sin conexión" }
+            checking = false
         }
     }
 
@@ -158,6 +172,7 @@ fun App(r: Radio) {
     var onlyFav by remember { mutableStateOf(false) }
     var open by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
+    var about by remember { mutableStateOf(false) }
     val list = remember(r.stations, query, onlyFav, r.favs) {
         r.stations.filter {
             (!onlyFav || it.url in r.favs) && (query.isBlank() || "${it.name} ${it.state} ${it.tags}".contains(query.trim(), true))
@@ -166,7 +181,7 @@ fun App(r: Radio) {
     BackHandler(open) { open = false }
     Box(Modifier.fillMaxSize().background(Ink)) {
         LazyColumn(contentPadding = PaddingValues(bottom = if (r.current != null) 110.dp else 24.dp)) {
-            item { Header(r.stations.size) }
+            item { Header(r.stations.size) { about = true } }
             item { HuipilBand() }
             r.update?.let { u -> item { UpdateBanner(u.first, u.second) } }
             item {
@@ -193,6 +208,7 @@ fun App(r: Radio) {
             item { Footer() }
         }
         if (adding) AddDialog(r) { adding = false }
+        if (about) AboutDialog(r) { about = false }
         r.current?.let { s ->
             Box(Modifier.align(Alignment.BottomCenter)) { Mini(r, s) { open = true } }
             AnimatedVisibility(open, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
@@ -203,8 +219,11 @@ fun App(r: Radio) {
 }
 
 @Composable
-private fun Header(n: Int) = Box(Modifier.fillMaxWidth().height(290.dp)) {
+private fun Header(n: Int, onAbout: () -> Unit) = Box(Modifier.fillMaxWidth().height(290.dp)) {
     Skyline(Modifier.fillMaxSize())
+    Text("i", color = Color.White, fontWeight = FontWeight.Black, fontSize = 16.sp, textAlign = TextAlign.Center,
+        modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(14.dp).size(36.dp).clip(CircleShape)
+            .background(Color.Black.copy(alpha = 0.3f)).clickable(onClick = onAbout).padding(top = 7.dp))
     Column(Modifier.statusBarsPadding().padding(horizontal = 22.dp, vertical = 14.dp)) {
         Text("EN VIVO · GUATEMALA", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
         Text("Radio\nGuatemala", color = Color.White, fontSize = 40.sp, lineHeight = 42.sp, fontWeight = FontWeight.Black)
@@ -357,5 +376,24 @@ private fun AddDialog(r: Radio, onClose: () -> Unit) = androidx.compose.ui.windo
         Text("Guardar", color = Ink, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(50)).background(if (ok) Gold else Gold.copy(alpha = 0.3f))
                 .clickable(enabled = ok) { r.add(name, url); onClose() }.padding(12.dp))
+    }
+}
+
+@Composable
+private fun AboutDialog(r: Radio, onClose: () -> Unit) = androidx.compose.ui.window.Dialog(onDismissRequest = onClose) {
+    val ctx = LocalContext.current
+    Column(Modifier.clip(RoundedCornerShape(24.dp)).background(CardBg).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text("Radio Guatemala", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black)
+        Text("Versión ${r.version}", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
+        Text("Creado por Israel Choxom", color = Gold, fontWeight = FontWeight.Bold, fontSize = 14.sp, modifier = Modifier.padding(top = 8.dp, bottom = 18.dp))
+        val up = r.update
+        Text(if (r.checking) "Buscando…" else "Buscar actualización", color = Ink, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)).background(Gold).clickable(enabled = !r.checking) { r.checkUpdate() }.padding(12.dp))
+        if (r.updateMsg.isNotEmpty()) Text(r.updateMsg, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 12.dp))
+        if (up != null) Text("Descargar ${up.first}", color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 12.dp).clip(RoundedCornerShape(50)).background(Quetzal)
+                .clickable { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(up.second))) }.padding(12.dp))
+        if (up != null) Text("Se descarga el APK; ábrelo para instalar encima de la versión actual.", color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp,
+            textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
     }
 }

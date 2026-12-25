@@ -76,7 +76,10 @@ object Update {
     }
 
     /** (etiqueta, url del APK) si hay versión más nueva que [cur]; null si no o sin red. */
-    fun check(cur: String): Pair<String, String>? = try {
+    fun check(cur: String): Pair<String, String>? = runCatching { fetch(cur) }.getOrNull()
+
+    /** Igual que [check] pero lanza excepción si no hay red (para distinguir "al día" de "sin conexión"). */
+    fun fetch(cur: String): Pair<String, String>? {
         val c = URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection
         c.connectTimeout = 8000; c.readTimeout = 8000
         c.setRequestProperty("Accept", "application/vnd.github+json")
@@ -85,8 +88,6 @@ object Update {
         val assets = o.getJSONArray("assets")
         val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
             .firstOrNull { it.getString("name").endsWith(".apk") }?.getString("browser_download_url")
-        if (apk != null && isNewer(tag, cur)) tag to apk else null
-    } catch (_: Exception) {
-        null
+        return if (apk != null && isNewer(tag, cur)) tag to apk else null
     }
 }
