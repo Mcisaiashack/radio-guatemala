@@ -7,6 +7,8 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -21,10 +23,12 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -39,6 +43,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -53,46 +59,90 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
+import java.text.Normalizer
 import kotlin.concurrent.thread
 
 const val CUSTOM = "Agregada por ti"
+val CATS = listOf("Todas", "Favoritas", "Recientes", "Cristianas", "Católicas", "Música", "Noticias")
+
+private val RX_CATH = Regex("cat[oó]lic|catholic|\\bmar[ií]a\\b|parroqui|di[oó]cesis|virgen|guadalupe", RegexOption.IGNORE_CASE)
+private val RX_CHR = Regex(
+    "crist|christ|evang|gospel|jes[uú]s|\\bdios\\b|biblia|alabanz|bendici|religio|ministeri|iglesia|se[ñn]or|esp[ií]ritu|gloria|aleluya|shalom|ebenezer|" +
+        "emman?uel|\\bsi[oó]n\\b|redenci|restauraci|manantial|felove|renuevo|profet|pentecost|adoraci|apost|salvaci|ungid|unci[oó]n|rhema|peniel|trompeta|celestial|nazar",
+    RegexOption.IGNORE_CASE
+)
+private val RX_NEWS = Regex("news|noticia|talk|periodis|informativ|deport|sport|opini[oó]n|emisoras unidas|punto 90", RegexOption.IGNORE_CASE)
+
+/** Categoría por nombre y género (el catálogo no trae una categoría propia). */
+fun catOf(s: Station): String {
+    val b = "${s.name} ${s.tags}"
+    return when {
+        RX_CATH.containsMatchIn(b) -> "Católicas"
+        RX_CHR.containsMatchIn(b) -> "Cristianas"
+        RX_NEWS.containsMatchIn(b) -> "Noticias"
+        else -> "Música"
+    }
+}
+
+/** Minúsculas y sin tildes, para que "estereo" encuentre "Estéreo". */
+fun fold(s: String) = Normalizer.normalize(s, Normalizer.Form.NFD).replace(Regex("\\p{Mn}+"), "").lowercase()
 
 class Radio(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("radio", 0)
-    private var base by mutableStateOf(Stations.load(app))
+    private var base by mutableStateOf(Stations.load(app, "stations.json"))
+    private var extras by mutableStateOf(Stations.load(app, "extras.json"))
+    private var more by mutableStateOf(Stations.load(app, "more.json"))
     var custom by mutableStateOf(loadCustom())
-    private val extras = Stations.extras(app)
-    private val more = Stations.more(app)
-    val stations: List<Station> get() = (custom + extras + base + more).distinctBy { it.url }
+    val stations: List<Station> by derivedStateOf { (custom + extras + base + more).distinctBy { it.url } }
+    val cats: Map<String, String> by derivedStateOf { stations.associate { it.url to catOf(it) } }
+    val counts: Map<String, Int> by derivedStateOf { cats.values.groupingBy { it }.eachCount() }
+    val blobs: Map<String, String> by derivedStateOf { stations.associate { it.url to fold("${it.name} ${it.state} ${it.tags}") } }
     var current by mutableStateOf<Station?>(null)
     var playing by mutableStateOf(false)
     var loading by mutableStateOf(false)
     var failed by mutableStateOf(false)
     var song by mutableStateOf("")
     var favs by mutableStateOf(prefs.getStringSet("f", emptySet())!!.toSet())
+    var recents by mutableStateOf(prefs.getString("r", "")!!.split('\n').filter { it.isNotEmpty() })
+    var sleepAt by mutableLongStateOf(0L)
     var update by mutableStateOf<Pair<String, String>?>(null)
+    var downloading by mutableStateOf(false)
     val version: String = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
     var checking by mutableStateOf(false)
     var updateMsg by mutableStateOf("")
+
     private var ctl: MediaController? = null
+    private var pending: Station? = null
+    private var errors = 0
+    private var sleepStep = -1
+    private var cleared = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val sleepRun = Runnable { sleepAt = 0; sleepStep = -1; stop(); if (cleared) MediaController.releaseFuture(fut) }
 
     private val listener = object : Player.Listener {
-        override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying }
-        override fun onPlaybackStateChanged(state: Int) { loading = state == Player.STATE_BUFFERING }
-        override fun onPlayerError(error: PlaybackException) { failed = true; playing = false; loading = false }
+        override fun onIsPlayingChanged(isPlaying: Boolean) { playing = isPlaying; if (isPlaying) { errors = 0; failed = false } }
+        override fun onPlaybackStateChanged(state: Int) { loading = state == Player.STATE_BUFFERING || (errors in 1..MAX_RETRIES && failed.not() && ctl?.playWhenReady == true) }
+        override fun onPlayerError(error: PlaybackException) {
+            playing = false
+            if (++errors > MAX_RETRIES) { failed = true; loading = false } else loading = true // el servicio ya está reintentando
+        }
         override fun onMediaMetadataChanged(m: MediaMetadata) { song = m.title?.toString().orEmpty() }
     }
     private val fut = MediaController.Builder(app, SessionToken(app, ComponentName(app, PlayerService::class.java))).buildAsync()
 
     init {
+        prefs.getString("last", null)?.let { u -> current = stations.firstOrNull { it.url == u } }
         fut.addListener({
             val c = fut.get(); ctl = c; c.addListener(listener)
             // si el servicio ya estaba sonando (app reabierta), recupera la emisora actual
             val u = c.currentMediaItem?.localConfiguration?.uri?.toString()
-            if (u != null) { current = stations.firstOrNull { it.url == u }; playing = c.isPlaying }
+            if (u != null && c.playbackState != Player.STATE_IDLE) { current = stations.firstOrNull { it.url == u } ?: current; playing = c.isPlaying }
+            pending?.let { start(it); pending = null }
         }, ContextCompat.getMainExecutor(app))
         thread {
             Stations.refresh(app)?.let { base = it }
+            Stations.remote(app, "more.json")?.let { more = it }
+            Stations.remote(app, "extras.json")?.let { extras = it }
             update = Update.check(version)
         }
     }
@@ -109,25 +159,56 @@ class Radio(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun play(s: Station) {
-        current = s; failed = false; song = ""
-        ctl?.run {
-            setMediaItem(MediaItem.Builder().setUri(s.url)
-                .setMediaMetadata(MediaMetadata.Builder().setTitle(s.name).setArtist("Radio Guatemala").build()).build())
-            prepare(); play()
-        }
+    /** Descarga e instala la versión nueva sin salir de la app. */
+    fun install() {
+        val u = update ?: return
+        if (downloading) return
+        downloading = Update.install(getApplication(), u.first, u.second) { downloading = false }
     }
+
+    fun play(s: Station) {
+        errors = 0
+        prefs.edit().putString("last", s.url).apply()
+        recents = (listOf(s.url) + recents.filter { it != s.url }).take(20)
+        prefs.edit().putString("r", recents.joinToString("\n")).apply()
+        start(s)
+    }
+
+    private fun start(s: Station) {
+        current = s; failed = false; song = ""
+        val c = ctl ?: run { pending = s; return }
+        c.setMediaItem(
+            MediaItem.Builder().setUri(s.url).setMediaMetadata(
+                MediaMetadata.Builder().setTitle(s.name).setArtist("Radio Guatemala")
+                    .apply { if (s.logo.isNotEmpty()) setArtworkUri(Uri.parse(s.logo)) }.build()
+            ).build()
+        )
+        c.prepare(); c.play()
+    }
+
+    fun stop() { ctl?.stop(); playing = false; loading = false; errors = 0 }
 
     /** En vivo no se "pausa": se detiene y al volver se reconecta al directo. */
     fun toggle() {
-        val c = ctl ?: return; val s = current ?: return
-        if (c.playWhenReady && c.playbackState != Player.STATE_IDLE) c.stop() else play(s)
+        val s = current ?: return
+        val c = ctl
+        if (c != null && c.playWhenReady && c.playbackState != Player.STATE_IDLE || loading) stop() else play(s)
     }
 
     fun step(d: Int, list: List<Station>) {
         if (list.isEmpty()) return
         val i = list.indexOfFirst { it.url == current?.url }
         play(list[(i + d + list.size) % list.size])
+    }
+
+    /** Temporizador para dormir: cada toque pasa a 15, 30, 60, 90 min y luego se apaga. */
+    fun sleepNext() {
+        val steps = listOf(15, 30, 60, 90)
+        handler.removeCallbacks(sleepRun)
+        sleepStep++
+        if (sleepStep >= steps.size) { sleepStep = -1; sleepAt = 0; return }
+        sleepAt = System.currentTimeMillis() + steps[sleepStep] * 60_000L
+        handler.postDelayed(sleepRun, steps[sleepStep] * 60_000L)
     }
 
     private fun loadCustom() = runCatching {
@@ -150,7 +231,11 @@ class Radio(app: Application) : AndroidViewModel(app) {
         prefs.edit().putStringSet("f", favs).apply()
     }
 
-    override fun onCleared() { ctl?.removeListener(listener); MediaController.releaseFuture(fut) }
+    override fun onCleared() {
+        cleared = true
+        ctl?.removeListener(listener)
+        if (sleepAt == 0L) MediaController.releaseFuture(fut) // con temporizador activo, el control sigue vivo hasta apagar
+    }
 }
 
 class MainActivity : ComponentActivity() {
@@ -167,34 +252,43 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+fun Modifier.desc(text: String) = semantics { contentDescription = text }
+
 @Composable
 fun App(r: Radio) {
     var query by remember { mutableStateOf("") }
-    var onlyFav by remember { mutableStateOf(false) }
+    var cat by remember { mutableStateOf("Todas") }
     var open by remember { mutableStateOf(false) }
     var adding by remember { mutableStateOf(false) }
     var about by remember { mutableStateOf(false) }
-    val list = remember(r.stations, query, onlyFav, r.favs) {
-        r.stations.filter {
-            (!onlyFav || it.url in r.favs) && (query.isBlank() || "${it.name} ${it.state} ${it.tags}".contains(query.trim(), true))
+    val list = remember(r.stations, query, cat, r.favs, r.recents) {
+        val byCat = when (cat) {
+            "Todas" -> r.stations
+            "Favoritas" -> r.stations.filter { it.url in r.favs }
+            "Recientes" -> r.recents.mapNotNull { u -> r.stations.firstOrNull { it.url == u } }
+            else -> r.stations.filter { r.cats[it.url] == cat }
         }
+        val q = fold(query.trim())
+        if (q.isEmpty()) byCat else byCat.filter { r.blobs[it.url]?.contains(q) == true }
     }
     BackHandler(open) { open = false }
     Box(Modifier.fillMaxSize().background(Ink)) {
         LazyColumn(contentPadding = PaddingValues(bottom = if (r.current != null) 110.dp else 24.dp)) {
             item { Header(r.stations.size) { about = true } }
             item { HuipilBand() }
-            r.update?.let { u -> item { UpdateBanner(u.first, u.second) } }
+            r.update?.let { u -> item { UpdateBanner(r, u.first) } }
             item {
-                Column(Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                    Box(Modifier.fillMaxWidth().height(46.dp).clip(RoundedCornerShape(23.dp)).background(CardBg).padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                Column(Modifier.padding(vertical = 14.dp)) {
+                    Box(Modifier.padding(horizontal = 16.dp).fillMaxWidth().height(46.dp).clip(RoundedCornerShape(23.dp)).background(CardBg).padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
                         if (query.isEmpty()) Text("Buscar emisora, ciudad o género…", color = Color.White.copy(alpha = 0.4f), fontSize = 15.sp)
                         BasicTextField(query, { query = it }, Modifier.fillMaxWidth(), singleLine = true,
                             textStyle = TextStyle(color = Color.White, fontSize = 15.sp), cursorBrush = SolidColor(Gold))
                     }
-                    Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Pill("Todas · ${r.stations.size}", !onlyFav) { onlyFav = false }
-                        Pill("♥ Favoritas · ${r.favs.size}", onlyFav) { onlyFav = true }
+                    Row(Modifier.padding(top = 12.dp).horizontalScroll(rememberScrollState()).padding(horizontal = 16.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (c in CATS) {
+                            val n = when (c) { "Todas" -> r.stations.size; "Favoritas" -> r.favs.size; "Recientes" -> r.recents.size; else -> r.counts[c] ?: 0 }
+                            Pill((if (c == "Favoritas") "♥ " else "") + "$c · $n", cat == c) { cat = c }
+                        }
                         Pill("＋ Agregar", false) { adding = true }
                     }
                 }
@@ -203,8 +297,12 @@ fun App(r: Radio) {
                 StationRow(r, s, s.url == r.current?.url, onPlay = { r.play(s) })
             }
             if (list.isEmpty()) item {
-                Text(if (onlyFav) "Aún no tienes favoritas.\nToca el corazón en una emisora." else "Sin resultados.",
-                    color = Color.White.copy(alpha = 0.5f), textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(40.dp))
+                Text(when {
+                    query.isNotBlank() -> "Sin resultados para \"$query\"."
+                    cat == "Favoritas" -> "Aún no tienes favoritas.\nToca el corazón en una emisora."
+                    cat == "Recientes" -> "Aquí aparecerán las emisoras que escuches."
+                    else -> "Sin resultados."
+                }, color = Color.White.copy(alpha = 0.5f), textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(40.dp))
             }
             item { Footer() }
         }
@@ -224,7 +322,7 @@ private fun Header(n: Int, onAbout: () -> Unit) = Box(Modifier.fillMaxWidth().he
     Skyline(Modifier.fillMaxSize())
     Text("i", color = Color.White, fontWeight = FontWeight.Black, fontSize = 16.sp, textAlign = TextAlign.Center,
         modifier = Modifier.align(Alignment.TopEnd).statusBarsPadding().padding(14.dp).size(36.dp).clip(CircleShape)
-            .background(Color.Black.copy(alpha = 0.3f)).clickable(onClick = onAbout).padding(top = 7.dp))
+            .background(Color.Black.copy(alpha = 0.3f)).desc("Acerca de y actualizaciones").clickable(onClick = onAbout).padding(top = 7.dp))
     Column(Modifier.statusBarsPadding().padding(horizontal = 22.dp, vertical = 14.dp)) {
         Text("EN VIVO · GUATEMALA", color = Gold, fontSize = 12.sp, fontWeight = FontWeight.Bold, letterSpacing = 3.sp)
         Text("Radio\nGuatemala", color = Color.White, fontSize = 40.sp, lineHeight = 42.sp, fontWeight = FontWeight.Black)
@@ -233,11 +331,9 @@ private fun Header(n: Int, onAbout: () -> Unit) = Box(Modifier.fillMaxWidth().he
 }
 
 @Composable
-private fun UpdateBanner(tag: String, url: String) {
-    val ctx = LocalContext.current
-    Text("Nueva versión $tag disponible · toca para actualizar", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp,
-        textAlign = TextAlign.Center,
-        modifier = Modifier.fillMaxWidth().background(Gold).clickable { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))) }.padding(12.dp))
+private fun UpdateBanner(r: Radio, tag: String) {
+    Text(if (r.downloading) "Descargando la actualización…" else "Nueva versión $tag · toca para instalar", color = Ink, fontWeight = FontWeight.Bold, fontSize = 13.sp,
+        textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().background(Gold).clickable { r.install() }.padding(12.dp))
 }
 
 @Composable
@@ -265,7 +361,7 @@ private fun StationRow(r: Radio, s: Station, current: Boolean, onPlay: () -> Uni
         if (current) { Eq(r.playing, a.copy(alpha = 1f), Modifier.padding(horizontal = 8.dp)) }
         if (s.state == CUSTOM) Text("✕", color = Color.White.copy(alpha = 0.5f), fontSize = 16.sp,
             modifier = Modifier.clip(CircleShape).clickable { r.remove(s) }.padding(8.dp))
-        Box(Modifier.size(42.dp).clip(CircleShape).clickable { r.fav(s) }, contentAlignment = Alignment.Center) {
+        Box(Modifier.size(42.dp).clip(CircleShape).desc("Favorita").clickable { r.fav(s) }, contentAlignment = Alignment.Center) {
             HeartIcon(s.url in r.favs, Modifier.size(22.dp))
         }
     }
@@ -298,7 +394,7 @@ private fun Mini(r: Radio, s: Station, onOpen: () -> Unit) {
 
 @Composable
 private fun PlayButton(r: Radio, size: Int) = Box(
-    Modifier.size(size.dp).clip(CircleShape).background(Color.White).clickable { r.toggle() }, contentAlignment = Alignment.Center
+    Modifier.size(size.dp).clip(CircleShape).background(Color.White).desc(if (r.playing) "Detener" else "Reproducir").clickable { r.toggle() }, contentAlignment = Alignment.Center
 ) {
     if (r.loading) CircularProgressIndicator(Modifier.size((size / 2).dp), color = Ink, strokeWidth = 2.5.dp)
     else PlayIcon(r.playing, Ink, Modifier.size((size / 1.8f).dp))
@@ -315,7 +411,7 @@ private fun Full(r: Radio, s: Station, list: List<Station>, onClose: () -> Unit)
     ) {
         HuipilBand(Modifier.statusBarsPadding())
         Box(Modifier.fillMaxWidth().padding(8.dp)) {
-            Box(Modifier.size(48.dp).clip(CircleShape).clickable(onClick = onClose), contentAlignment = Alignment.Center) { ChevronDown(Color.White, Modifier.size(30.dp)) }
+            Box(Modifier.size(48.dp).clip(CircleShape).desc("Cerrar").clickable(onClick = onClose), contentAlignment = Alignment.Center) { ChevronDown(Color.White, Modifier.size(30.dp)) }
             Text("REPRODUCIENDO", color = Gold, fontSize = 12.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
         }
         Spacer(Modifier.weight(1f))
@@ -337,13 +433,15 @@ private fun Full(r: Radio, s: Station, list: List<Station>, onClose: () -> Unit)
         Eq(r.playing, Gold)
         Spacer(Modifier.weight(1f))
         androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(22.dp)) {
-            Box(Modifier.size(46.dp).clip(CircleShape).clickable { r.fav(s) }, contentAlignment = Alignment.Center) { HeartIcon(s.url in r.favs, Modifier.size(26.dp)) }
-            Box(Modifier.size(52.dp).clip(CircleShape).clickable { r.step(-1, list) }, contentAlignment = Alignment.Center) { SkipIcon(false, Color.White, Modifier.size(32.dp)) }
+            Box(Modifier.size(46.dp).clip(CircleShape).desc("Favorita").clickable { r.fav(s) }, contentAlignment = Alignment.Center) { HeartIcon(s.url in r.favs, Modifier.size(26.dp)) }
+            Box(Modifier.size(52.dp).clip(CircleShape).desc("Anterior").clickable { r.step(-1, list) }, contentAlignment = Alignment.Center) { SkipIcon(false, Color.White, Modifier.size(32.dp)) }
             PlayButton(r, 76)
-            Box(Modifier.size(52.dp).clip(CircleShape).clickable { r.step(1, list) }, contentAlignment = Alignment.Center) { SkipIcon(true, Color.White, Modifier.size(32.dp)) }
+            Box(Modifier.size(52.dp).clip(CircleShape).desc("Siguiente").clickable { r.step(1, list) }, contentAlignment = Alignment.Center) { SkipIcon(true, Color.White, Modifier.size(32.dp)) }
             Spacer(Modifier.size(46.dp))
         }
-        Spacer(Modifier.height(22.dp))
+        Spacer(Modifier.height(18.dp))
+        Pill(if (r.sleepAt > 0) "☾ Se apaga ${java.text.SimpleDateFormat("h:mm a", java.util.Locale("es", "GT")).format(java.util.Date(r.sleepAt))}" else "☾ Dormir", r.sleepAt > 0) { r.sleepNext() }
+        Spacer(Modifier.height(16.dp))
         Text("Creado por Israel Choxom", color = Gold, fontSize = 13.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp,
             modifier = Modifier.navigationBarsPadding().padding(bottom = 18.dp))
     }
@@ -382,7 +480,6 @@ private fun AddDialog(r: Radio, onClose: () -> Unit) = androidx.compose.ui.windo
 
 @Composable
 private fun AboutDialog(r: Radio, onClose: () -> Unit) = androidx.compose.ui.window.Dialog(onDismissRequest = onClose) {
-    val ctx = LocalContext.current
     Column(Modifier.clip(RoundedCornerShape(24.dp)).background(CardBg).padding(22.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("Radio Guatemala", color = Color.White, fontSize = 22.sp, fontWeight = FontWeight.Black)
         Text("Versión ${r.version}", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp)
@@ -391,10 +488,10 @@ private fun AboutDialog(r: Radio, onClose: () -> Unit) = androidx.compose.ui.win
         Text(if (r.checking) "Buscando…" else "Buscar actualización", color = Ink, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(50)).background(Gold).clickable(enabled = !r.checking) { r.checkUpdate() }.padding(12.dp))
         if (r.updateMsg.isNotEmpty()) Text(r.updateMsg, color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 12.dp))
-        if (up != null) Text("Descargar ${up.first}", color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+        if (up != null) Text(if (r.downloading) "Descargando…" else "Instalar ${up.first}", color = Color.White, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
             modifier = Modifier.fillMaxWidth().padding(top = 12.dp).clip(RoundedCornerShape(50)).background(Quetzal)
-                .clickable { ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(up.second))) }.padding(12.dp))
-        if (up != null) Text("Se descarga el APK; ábrelo para instalar encima de la versión actual.", color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp,
-            textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
+                .clickable(enabled = !r.downloading) { r.install() }.padding(12.dp))
+        if (up != null) Text("Se descarga aquí mismo y se abre el instalador. La primera vez Android pide permitir instalar desde Radio Guatemala.",
+            color = Color.White.copy(alpha = 0.45f), fontSize = 11.sp, textAlign = TextAlign.Center, modifier = Modifier.padding(top = 8.dp))
     }
 }

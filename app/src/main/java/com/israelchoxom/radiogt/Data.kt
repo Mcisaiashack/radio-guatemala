@@ -1,6 +1,14 @@
 package com.israelchoxom.radiogt
 
+import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.net.Uri
+import android.provider.Settings
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
@@ -9,9 +17,26 @@ import java.net.URL
 
 data class Station(val name: String, val url: String, val codec: String, val bitrate: Int, val state: String, val tags: String, val logo: String = "")
 
-/** Emisoras: copia incluida en assets, refrescada desde radio-browser.info (catálogo comunitario) en cada arranque. */
+/** Reintentos automáticos de reconexión (los usa el servicio y la pantalla, para mostrar "Sin señal" solo al final). */
+const val MAX_RETRIES = 4
+
+private fun get(url: String, ms: Int = 15000): String {
+    val c = URL(url).openConnection() as HttpURLConnection
+    c.connectTimeout = 8000; c.readTimeout = ms
+    c.setRequestProperty("User-Agent", "RadioGuatemala/1.0")
+    return c.inputStream.bufferedReader().readText()
+}
+
+/**
+ * Catálogo de emisoras. Tres fuentes:
+ *  - stations.json: radio-browser.info, se refresca en cada arranque.
+ *  - more.json / extras.json: lista propia verificada, vive en este repo de GitHub; la app baja la última versión
+ *    en cada arranque, así que se pueden agregar emisoras sin publicar un APK nuevo.
+ * Cada archivo tiene copia en assets (primer uso / sin internet).
+ */
 object Stations {
     private val HOSTS = listOf("de1", "nl1", "at1")
+    private const val RAW = "https://raw.githubusercontent.com/${Update.REPO}/main/app/src/main/assets/"
 
     fun parse(json: String): List<Station> {
         val a = JSONArray(json)
@@ -21,25 +46,27 @@ object Stations {
         }
     }
 
-    /** Emisoras verificadas a mano que el catálogo no trae (se suman siempre). */
-    fun extras(ctx: Context): List<Station> = parse(ctx.assets.open("extras.json").bufferedReader().readText())
+    /** La copia descargada solo vale si es más nueva que la instalación de la app (si no, manda la de assets). */
+    fun load(ctx: Context, name: String): List<Station> {
+        val f = File(ctx.filesDir, name)
+        val installed = ctx.packageManager.getPackageInfo(ctx.packageName, 0).lastUpdateTime
+        if (f.exists() && f.lastModified() > installed) runCatching { return parse(f.readText()) }
+        return parse(ctx.assets.open(name).bufferedReader().readText())
+    }
 
-    /** Emisoras de Guatemala del directorio TuneIn, con la transmisión ya verificada al armar la app. */
-    fun more(ctx: Context): List<Station> = parse(ctx.assets.open("more.json").bufferedReader().readText())
-
-    fun load(ctx: Context): List<Station> {
-        val f = File(ctx.filesDir, "stations.json")
-        return parse(if (f.exists()) f.readText() else ctx.assets.open("stations.json").bufferedReader().readText())
+    /** Baja la última lista propia desde GitHub (null si no hay red o viene vacía). */
+    fun remote(ctx: Context, name: String): List<Station>? = try {
+        val txt = get(RAW + name)
+        val l = parse(txt)
+        if (l.isEmpty()) null else { File(ctx.filesDir, name).writeText(txt); l }
+    } catch (_: Exception) {
+        null
     }
 
     fun refresh(ctx: Context): List<Station>? {
         for (h in HOSTS) {
             try {
-                val c = URL("https://$h.api.radio-browser.info/json/stations/search?countrycode=GT&hidebroken=true&order=clickcount&reverse=true&limit=500")
-                    .openConnection() as HttpURLConnection
-                c.connectTimeout = 8000; c.readTimeout = 15000
-                c.setRequestProperty("User-Agent", "RadioGuatemala/1.0")
-                val src = JSONArray(c.inputStream.bufferedReader().readText())
+                val src = JSONArray(get("https://$h.api.radio-browser.info/json/stations/search?countrycode=GT&hidebroken=true&order=clickcount&reverse=true&limit=500"))
                 val seen = HashSet<String>()
                 val out = JSONArray()
                 for (i in 0 until src.length()) {
@@ -64,7 +91,7 @@ object Stations {
     }
 }
 
-/** Actualizaciones: consulta el último Release de GitHub; si hay un APK más nuevo, la app lo ofrece. */
+/** Actualizaciones: consulta el último Release de GitHub; si hay un APK más nuevo, la app lo descarga e instala. */
 object Update {
     const val REPO = "Mcisaiashack/radio-guatemala"
 
@@ -83,14 +110,43 @@ object Update {
 
     /** Igual que [check] pero lanza excepción si no hay red (para distinguir "al día" de "sin conexión"). */
     fun fetch(cur: String): Pair<String, String>? {
-        val c = URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection
-        c.connectTimeout = 8000; c.readTimeout = 8000
-        c.setRequestProperty("Accept", "application/vnd.github+json")
-        val o = JSONObject(c.inputStream.bufferedReader().readText())
+        val o = JSONObject(get("https://api.github.com/repos/$REPO/releases/latest", 8000))
         val tag = o.getString("tag_name")
         val assets = o.getJSONArray("assets")
         val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
             .firstOrNull { it.getString("name").endsWith(".apk") }?.getString("browser_download_url")
         return if (apk != null && isNewer(tag, cur)) tag to apk else null
+    }
+
+    /**
+     * Descarga el APK dentro de la app y abre el instalador. Devuelve false si primero hay que dar el permiso
+     * "instalar apps desconocidas" (se abre su pantalla; al volver, se toca de nuevo).
+     */
+    fun install(ctx: Context, tag: String, url: String, onDone: () -> Unit): Boolean {
+        val app = ctx.applicationContext
+        if (!app.packageManager.canRequestPackageInstalls()) {
+            app.startActivity(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:${app.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+            return false
+        }
+        val f = File(app.getExternalFilesDir(null), "RadioGuatemala-$tag.apk").also { it.delete() }
+        val dm = app.getSystemService(DownloadManager::class.java)
+        val id = dm.enqueue(
+            DownloadManager.Request(Uri.parse(url)).setTitle("Radio Guatemala $tag").setDestinationUri(Uri.fromFile(f))
+                .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+        )
+        ContextCompat.registerReceiver(app, object : BroadcastReceiver() {
+            override fun onReceive(c: Context, i: Intent) {
+                if (i.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1) != id) return
+                app.unregisterReceiver(this)
+                onDone()
+                if (f.exists() && f.length() > 100_000) app.startActivity(
+                    Intent(Intent.ACTION_VIEW).setDataAndType(FileProvider.getUriForFile(app, "${app.packageName}.files", f), "application/vnd.android.package-archive")
+                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+                )
+            }
+        }, IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE), ContextCompat.RECEIVER_NOT_EXPORTED)
+        return true
     }
 }
