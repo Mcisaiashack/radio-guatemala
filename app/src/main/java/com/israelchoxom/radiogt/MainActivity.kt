@@ -166,6 +166,14 @@ class Radio(app: Application) : AndroidViewModel(app) {
         downloading = Update.install(getApplication(), u.first, u.second) { downloading = false }
     }
 
+    /** Al tocar la notificación de actualización: busca la versión y la instala sin pasos extra. */
+    fun installLatest() {
+        thread {
+            val u = update ?: Update.check(version)?.also { update = it }
+            if (u != null) install()
+        }
+    }
+
     fun play(s: Station) {
         errors = 0
         prefs.edit().putString("last", s.url).apply()
@@ -248,7 +256,14 @@ class MainActivity : ComponentActivity() {
             navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
         )
         if (Build.VERSION.SDK_INT >= 33) requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        UpdateWorker.schedule(this)
+        if (intent?.getBooleanExtra(UpdateWorker.EXTRA_INSTALL, false) == true) radio.installLatest()
         setContent { App(radio) }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getBooleanExtra(UpdateWorker.EXTRA_INSTALL, false)) radio.installLatest()
     }
 }
 
