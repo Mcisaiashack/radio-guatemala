@@ -7,7 +7,7 @@ import java.io.File
 import java.net.HttpURLConnection
 import java.net.URL
 
-data class Station(val name: String, val url: String, val codec: String, val bitrate: Int, val state: String, val tags: String)
+data class Station(val name: String, val url: String, val codec: String, val bitrate: Int, val state: String, val tags: String, val logo: String = "")
 
 /** Emisoras: copia incluida en assets, refrescada desde radio-browser.info (catálogo comunitario) en cada arranque. */
 object Stations {
@@ -17,9 +17,12 @@ object Stations {
         val a = JSONArray(json)
         return List(a.length()) {
             val o = a.getJSONObject(it)
-            Station(o.getString("n"), o.getString("u"), o.optString("c"), o.optInt("b"), o.optString("s"), o.optString("t"))
+            Station(o.getString("n"), o.getString("u"), o.optString("c"), o.optInt("b"), o.optString("s"), o.optString("t"), o.optString("f"))
         }
     }
+
+    /** Emisoras verificadas a mano que el catálogo no trae (se suman siempre). */
+    fun extras(ctx: Context): List<Station> = parse(ctx.assets.open("extras.json").bufferedReader().readText())
 
     fun load(ctx: Context): List<Station> {
         val f = File(ctx.filesDir, "stations.json")
@@ -43,7 +46,7 @@ object Stations {
                     if (u.isEmpty() || n.isEmpty() || !seen.add(u)) continue
                     out.put(
                         JSONObject().put("n", n).put("u", u).put("c", o.optString("codec")).put("b", o.optInt("bitrate"))
-                            .put("s", o.optString("state").trim())
+                            .put("s", o.optString("state").trim()).put("f", o.optString("favicon").trim().takeIf { it.startsWith("http") } ?: "")
                             .put("t", o.optString("tags").split(',').filter { it.isNotBlank() }.take(3).joinToString(", "))
                     )
                 }

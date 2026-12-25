@@ -61,7 +61,8 @@ class Radio(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("radio", 0)
     private var base by mutableStateOf(Stations.load(app))
     var custom by mutableStateOf(loadCustom())
-    val stations: List<Station> get() = custom + base
+    private val extras = Stations.extras(app)
+    val stations: List<Station> get() = (custom + extras + base).distinctBy { it.url }
     var current by mutableStateOf<Station?>(null)
     var playing by mutableStateOf(false)
     var loading by mutableStateOf(false)
@@ -298,7 +299,10 @@ private fun Full(r: Radio, s: Station, list: List<Station>, onClose: () -> Unit)
             Text("REPRODUCIENDO", color = Gold, fontSize = 12.sp, letterSpacing = 3.sp, fontWeight = FontWeight.Bold, modifier = Modifier.align(Alignment.Center))
         }
         Spacer(Modifier.weight(1f))
-        Disc(s, r.playing, Modifier.size(270.dp))
+        Box(contentAlignment = Alignment.Center) {
+            Disc(s, r.playing, Modifier.size(270.dp))
+            if (s.logo.isNotEmpty()) Cover(s, 96.dp)
+        }
         Spacer(Modifier.height(26.dp))
         androidx.compose.foundation.layout.Row(verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(9.dp).alpha(if (r.playing) blink else 0.4f).clip(CircleShape).background(Huipil))

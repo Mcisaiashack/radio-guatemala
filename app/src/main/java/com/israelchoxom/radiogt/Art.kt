@@ -21,6 +21,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.layout.ContentScale
+import coil.compose.AsyncImage
 
 val Ink = Color(0xFF120E26)
 val CardBg = Color(0xFF1E1840)
@@ -121,11 +123,14 @@ private fun initials(n: String) =
 @Composable
 fun Cover(s: Station, d: Dp, modifier: Modifier = Modifier) {
     val (a, b) = pal(s.name)
+    var logoOk by remember(s.logo) { mutableStateOf(false) }
     Box(
-        modifier.size(d).clip(RoundedCornerShape(d * 0.26f)).background(Brush.linearGradient(listOf(a, b))),
+        modifier.size(d).clip(RoundedCornerShape(d * 0.26f)).background(if (logoOk) SolidColor(Color.White) else Brush.linearGradient(listOf(a, b))),
         contentAlignment = Alignment.Center
     ) {
-        Canvas(Modifier.fillMaxSize()) {
+        // logo real de la emisora; mientras carga (o si falla) se ve la carátula generada
+        if (s.logo.isNotEmpty()) AsyncImage(s.logo, s.name, Modifier.fillMaxSize().padding(d * 0.06f), onSuccess = { logoOk = true }, contentScale = ContentScale.Fit)
+        if (!logoOk) Canvas(Modifier.fillMaxSize()) {
             for (k in 1..4) {
                 val r = size.minDimension * 0.14f * k
                 val c = center
@@ -135,7 +140,7 @@ fun Cover(s: Station, d: Dp, modifier: Modifier = Modifier) {
             }
         }
         val f = freqOf(s.name)
-        Text(
+        if (!logoOk) Text(
             f ?: initials(s.name), color = Color.White, fontWeight = FontWeight.Black,
             fontSize = (d.value * (if (f != null && f.length > 4) 0.26f else 0.32f)).sp
         )
