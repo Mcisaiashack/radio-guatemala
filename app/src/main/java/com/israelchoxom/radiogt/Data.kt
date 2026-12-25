@@ -24,6 +24,9 @@ object Stations {
     /** Emisoras verificadas a mano que el catálogo no trae (se suman siempre). */
     fun extras(ctx: Context): List<Station> = parse(ctx.assets.open("extras.json").bufferedReader().readText())
 
+    /** Emisoras de Guatemala del directorio TuneIn, con la transmisión ya verificada al armar la app. */
+    fun more(ctx: Context): List<Station> = parse(ctx.assets.open("more.json").bufferedReader().readText())
+
     fun load(ctx: Context): List<Station> {
         val f = File(ctx.filesDir, "stations.json")
         return parse(if (f.exists()) f.readText() else ctx.assets.open("stations.json").bufferedReader().readText())

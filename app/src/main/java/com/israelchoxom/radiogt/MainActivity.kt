@@ -62,7 +62,8 @@ class Radio(app: Application) : AndroidViewModel(app) {
     private var base by mutableStateOf(Stations.load(app))
     var custom by mutableStateOf(loadCustom())
     private val extras = Stations.extras(app)
-    val stations: List<Station> get() = (custom + extras + base).distinctBy { it.url }
+    private val more = Stations.more(app)
+    val stations: List<Station> get() = (custom + extras + base + more).distinctBy { it.url }
     var current by mutableStateOf<Station?>(null)
     var playing by mutableStateOf(false)
     var loading by mutableStateOf(false)
