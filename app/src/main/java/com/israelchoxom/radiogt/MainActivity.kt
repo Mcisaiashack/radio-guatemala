@@ -55,9 +55,13 @@ import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
 import kotlin.concurrent.thread
 
+const val CUSTOM = "Agregada por ti"
+
 class Radio(app: Application) : AndroidViewModel(app) {
     private val prefs = app.getSharedPreferences("radio", 0)
-    var stations by mutableStateOf(Stations.load(app))
+    private var base by mutableStateOf(Stations.load(app))
+    var custom by mutableStateOf(loadCustom())
+    val stations: List<Station> get() = custom + base
     var current by mutableStateOf<Station?>(null)
     var playing by mutableStateOf(false)
     var loading by mutableStateOf(false)
@@ -83,7 +87,7 @@ class Radio(app: Application) : AndroidViewModel(app) {
             if (u != null) { current = stations.firstOrNull { it.url == u }; playing = c.isPlaying }
         }, ContextCompat.getMainExecutor(app))
         thread {
-            Stations.refresh(app)?.let { stations = it }
+            Stations.refresh(app)?.let { base = it }
             val v = app.packageManager.getPackageInfo(app.packageName, 0).versionName.orEmpty()
             update = Update.check(v)
         }
@@ -109,6 +113,21 @@ class Radio(app: Application) : AndroidViewModel(app) {
         val i = list.indexOfFirst { it.url == current?.url }
         play(list[(i + d + list.size) % list.size])
     }
+
+    private fun loadCustom() = runCatching {
+        val a = org.json.JSONArray(prefs.getString("c", "[]"))
+        List(a.length()) { Station(a.getJSONObject(it).getString("n"), a.getJSONObject(it).getString("u"), "", 0, CUSTOM, "") }
+    }.getOrDefault(emptyList())
+
+    private fun saveCustom() = prefs.edit().putString("c", org.json.JSONArray(custom.map { org.json.JSONObject().put("n", it.name).put("u", it.url) }).toString()).apply()
+
+    /** Emisoras que no están en el catálogo: el usuario pone nombre y enlace del stream. */
+    fun add(name: String, url: String) {
+        custom = listOf(Station(name.trim(), url.trim(), "", 0, CUSTOM, "")) + custom.filter { it.url != url.trim() }
+        saveCustom()
+    }
+
+    fun remove(s: Station) { custom = custom - s; saveCustom() }
 
     fun fav(s: Station) {
         favs = if (s.url in favs) favs - s.url else favs + s.url
@@ -137,6 +156,7 @@ fun App(r: Radio) {
     var query by remember { mutableStateOf("") }
     var onlyFav by remember { mutableStateOf(false) }
     var open by remember { mutableStateOf(false) }
+    var adding by remember { mutableStateOf(false) }
     val list = remember(r.stations, query, onlyFav, r.favs) {
         r.stations.filter {
             (!onlyFav || it.url in r.favs) && (query.isBlank() || "${it.name} ${it.state} ${it.tags}".contains(query.trim(), true))
@@ -158,6 +178,7 @@ fun App(r: Radio) {
                     Row(Modifier.padding(top = 12.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         Pill("Todas · ${r.stations.size}", !onlyFav) { onlyFav = false }
                         Pill("♥ Favoritas · ${r.favs.size}", onlyFav) { onlyFav = true }
+                        Pill("＋ Agregar", false) { adding = true }
                     }
                 }
             }
@@ -170,6 +191,7 @@ fun App(r: Radio) {
             }
             item { Footer() }
         }
+        if (adding) AddDialog(r) { adding = false }
         r.current?.let { s ->
             Box(Modifier.align(Alignment.BottomCenter)) { Mini(r, s) { open = true } }
             AnimatedVisibility(open, enter = slideInVertically { it } + fadeIn(), exit = slideOutVertically { it } + fadeOut()) {
@@ -220,6 +242,8 @@ private fun StationRow(r: Radio, s: Station, current: Boolean, onPlay: () -> Uni
             Text(sub, color = Color.White.copy(alpha = 0.55f), fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
         if (current) { Eq(r.playing, a.copy(alpha = 1f), Modifier.padding(horizontal = 8.dp)) }
+        if (s.state == CUSTOM) Text("✕", color = Color.White.copy(alpha = 0.5f), fontSize = 16.sp,
+            modifier = Modifier.clip(CircleShape).clickable { r.remove(s) }.padding(8.dp))
         Box(Modifier.size(42.dp).clip(CircleShape).clickable { r.fav(s) }, contentAlignment = Alignment.Center) {
             HeartIcon(s.url in r.favs, Modifier.size(22.dp))
         }
@@ -307,4 +331,27 @@ private fun Footer() = Column(Modifier.fillMaxWidth().padding(top = 18.dp), hori
     Text("Hecho con ♥ en Guatemala", color = Color.White.copy(alpha = 0.6f), fontSize = 13.sp, modifier = Modifier.padding(top = 18.dp))
     Text("Creado por Israel Choxom", color = Gold, fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.sp, modifier = Modifier.padding(top = 4.dp))
     Text("Catálogo de emisoras: radio-browser.info", color = Color.White.copy(alpha = 0.35f), fontSize = 11.sp, modifier = Modifier.padding(top = 6.dp))
+}
+
+@Composable
+private fun AddDialog(r: Radio, onClose: () -> Unit) = androidx.compose.ui.window.Dialog(onDismissRequest = onClose) {
+    var name by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf("") }
+    val ok = name.isNotBlank() && url.trim().startsWith("http")
+    Column(Modifier.clip(RoundedCornerShape(24.dp)).background(CardBg).padding(22.dp)) {
+        Text("Agregar emisora", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Black)
+        Text("Para una radio que no esté en la lista, pega el enlace de su transmisión en vivo (el que empieza con http).",
+            color = Color.White.copy(alpha = 0.6f), fontSize = 12.sp, modifier = Modifier.padding(top = 6.dp, bottom = 14.dp))
+        for ((v, hint) in listOf("n" to "Nombre (ej. La Voz de la Trompeta)", "u" to "Enlace del stream (http…)")) {
+            val value = if (v == "n") name else url
+            Box(Modifier.fillMaxWidth().padding(bottom = 10.dp).height(46.dp).clip(RoundedCornerShape(23.dp)).background(Ink).padding(horizontal = 18.dp), contentAlignment = Alignment.CenterStart) {
+                if (value.isEmpty()) Text(hint, color = Color.White.copy(alpha = 0.35f), fontSize = 14.sp, maxLines = 1)
+                BasicTextField(value, { if (v == "n") name = it else url = it }, Modifier.fillMaxWidth(), singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp), cursorBrush = SolidColor(Gold))
+            }
+        }
+        Text("Guardar", color = Ink, fontWeight = FontWeight.Bold, textAlign = TextAlign.Center,
+            modifier = Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(50)).background(if (ok) Gold else Gold.copy(alpha = 0.3f))
+                .clickable(enabled = ok) { r.add(name, url); onClose() }.padding(12.dp))
+    }
 }
